@@ -1,0 +1,204 @@
+# ============================================================
+# ONSHORE - Padronizacao de notebooks
+# Arquivo: onshore.ps1
+# Executar como Administrador
+# Ordem: AnyDesk > PDFgear > Office
+# ============================================================
+
+# ---- CONFIGURE AQUI ----------------------------------------
+# Office: instalador oficial da Microsoft (sempre a versao atual)
+# Edicao precisa combinar com a licenca, senao o Office nao ativa:
+#   O365HomePremRetail  = Microsoft 365 Personal / Family (a mesma do OfficeSetup.exe antigo)
+#   O365BusinessRetail  = Microsoft 365 Business Standard / Premium
+#   O365ProPlusRetail   = Microsoft 365 E3 / E5
+$OfficeUrl    = "https://officecdn.microsoft.com/pr/wsus/setup.exe"
+$OfficeEdicao = "O365HomePremRetail"
+$OfficeIdioma = "pt-br"
+
+# Programas: baixa direto do site oficial; se falhar, tenta o winget
+# Detectar = parte do nome que aparece em "Aplicativos instalados"
+$Programas = @(
+    @{
+        Nome     = "AnyDesk"
+        Id       = "AnyDesk.AnyDesk"
+        Detectar = "AnyDesk"
+        Url      = "https://download.anydesk.com/AnyDesk.exe"
+        Args     = '--install "C:\Program Files (x86)\AnyDesk" --start-with-win --create-shortcuts --create-desktop-icon --silent'
+    },
+    @{
+        Nome     = "PDFgear"
+        Id       = "PDFgear.PDFgear"
+        Detectar = "PDFgear"
+        Url      = "https://downloadfiles.pdfgear.com/releases/windows/pdfgear_setup_v3.0.1.exe"
+        Args     = "/VERYSILENT /NORESTART"
+    }
+)
+
+# ------------------------------------------------------------
+
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = "SilentlyContinue"   # downloads muito mais rapidos no PS 5.1
+
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $admin) {
+    Write-Host "Execute o PowerShell como ADMINISTRADOR." -ForegroundColor Red
+    exit 1
+}
+
+$Host.UI.RawUI.WindowTitle = "Onshore"
+Write-Host "=== ONSHORE - Padronizacao de notebooks ===" -ForegroundColor Cyan
+
+$Pasta = "C:\Padrao"
+New-Item -ItemType Directory -Path $Pasta -Force | Out-Null
+# Usuario comum so le a pasta: nao altera os instaladores
+# (SIDs: S-1-5-18 = SYSTEM, S-1-5-32-544 = Administradores, S-1-5-32-545 = Usuarios)
+icacls $Pasta /setowner "*S-1-5-32-544" /T /C /Q | Out-Null
+icacls $Pasta /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /Q | Out-Null
+Start-Transcript -Path "$Pasta\log_$(Get-Date -Format yyyyMMdd_HHmm).txt" | Out-Null
+
+$Falhas = @()
+
+# Baixa um arquivo e confere se e mesmo um .exe
+# (evita tratar pagina de login/bloqueio como se fosse o arquivo)
+function Baixar-Arquivo {
+    param([string]$Url, [string]$Destino, [string]$Tipo)
+
+    Invoke-WebRequest -Uri $Url -OutFile $Destino -UseBasicParsing
+
+    $fs  = [IO.File]::OpenRead($Destino)
+    $buf = New-Object byte[] 4
+    $null = $fs.Read($buf, 0, 4)
+    $fs.Close()
+
+    $ok = $false
+    if ($Tipo -eq "exe") { $ok = ($buf[0] -eq 0x4D -and $buf[1] -eq 0x5A) }
+
+    if (-not $ok) {
+        Remove-Item $Destino -Force -ErrorAction SilentlyContinue
+        throw "O link nao devolveu um arquivo $Tipo valido (404, login ou bloqueio): $Url"
+    }
+}
+
+# Confere de verdade se o programa esta instalado (lista de aplicativos do Windows)
+function Test-Instalado {
+    param([string]$Nome)
+    $chaves = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+    $achou = Get-ItemProperty $chaves -ErrorAction SilentlyContinue |
+             Where-Object { $_.DisplayName -like "*$Nome*" } |
+             Select-Object -First 1
+    return [bool]$achou
+}
+
+# ---- 1. AnyDesk e PDFgear ----------------------------------
+$temWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
+if (-not $temWinget) {
+    Write-Host "winget nao encontrado (sem plano B se o download falhar)." -ForegroundColor Yellow
+}
+
+foreach ($app in $Programas) {
+    Write-Host "Instalando $($app.Nome) ..." -ForegroundColor Cyan
+
+    if (Test-Instalado $app.Detectar) {
+        Write-Host "$($app.Nome) ja esta instalado." -ForegroundColor Green
+        continue
+    }
+
+    # Tentativa 1: download direto do site oficial
+    if (-not (Test-Instalado $app.Detectar)) {
+        Write-Host "Baixando $($app.Nome) direto do site oficial..." -ForegroundColor Gray
+        try {
+            $arq = "$Pasta\$($app.Nome)_setup.exe"
+            Baixar-Arquivo -Url $app.Url -Destino $arq -Tipo "exe"
+            $proc = Start-Process -FilePath $arq -ArgumentList $app.Args -Wait -PassThru
+            Write-Host "Instalador terminou (codigo $($proc.ExitCode))." -ForegroundColor Gray
+            Start-Sleep -Seconds 3
+        } catch {
+            Write-Host "Falha no download de $($app.Nome): $_" -ForegroundColor Red
+        }
+    }
+
+    # Tentativa 2: winget (so se o download direto falhar)
+    if ($temWinget -and -not (Test-Instalado $app.Detectar)) {
+        Write-Host "Download direto nao resolveu. Tentando pelo winget..." -ForegroundColor Yellow
+        try {
+            winget install --id $app.Id --exact --source winget --silent --accept-package-agreements --accept-source-agreements | Out-Host
+        } catch { }
+
+        if (-not (Test-Instalado $app.Detectar)) {
+            Write-Host "winget nao instalou. Resetando fontes e tentando de novo..." -ForegroundColor Yellow
+            try {
+                winget source reset --force | Out-Null
+                winget source update | Out-Null
+                winget install --id $app.Id --exact --source winget --silent --accept-package-agreements --accept-source-agreements | Out-Host
+            } catch { }
+        }
+    }
+
+    # Confirmacao final: so conta como OK se o programa aparece instalado
+    if (Test-Instalado $app.Detectar) {
+        Write-Host "$($app.Nome) instalado com sucesso." -ForegroundColor Green
+    } else {
+        Write-Host "$($app.Nome) NAO foi instalado." -ForegroundColor Red
+        $Falhas += $app.Nome
+    }
+}
+
+# ---- 2. Office (site oficial da Microsoft) -----------------
+Write-Host "Instalando Microsoft Office ..." -ForegroundColor Cyan
+try {
+    # Fecha instalador de execucao anterior (evita "arquivo em uso")
+    Get-Process -Name "OfficeSetup*", "OfficeClickToRun" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    Remove-Item "$Pasta\OfficeSetup*.exe" -Force -ErrorAction SilentlyContinue
+
+    # Nome unico a cada execucao
+    $office = "$Pasta\OfficeSetup_$(Get-Date -Format HHmmss).exe"
+    Baixar-Arquivo -Url $OfficeUrl -Destino $office -Tipo "exe"
+
+    # So executa se o arquivo for assinado pela Microsoft
+    $assinatura = Get-AuthenticodeSignature -FilePath $office
+    if ($assinatura.Status -ne "Valid" -or $assinatura.SignerCertificate.Subject -notmatch "O=Microsoft Corporation") {
+        throw "O instalador baixado nao tem assinatura valida da Microsoft."
+    }
+
+    $config = "$Pasta\office.xml"
+    $xml = @"
+<Configuration>
+  <Add>
+    <Product ID="$OfficeEdicao">
+      <Language ID="$OfficeIdioma" />
+    </Product>
+  </Add>
+  <Updates Enabled="TRUE" />
+  <Display Level="Full" AcceptEULA="TRUE" />
+</Configuration>
+"@
+    Set-Content -Path $config -Value $xml -Encoding UTF8
+
+    Write-Host "Baixando e instalando o Office ($OfficeIdioma). Pode demorar. NAO feche nenhuma janela..." -ForegroundColor Yellow
+    # -NoNewWindow: roda nesta mesma janela, sem abrir uma janela preta a parte
+    $proc = Start-Process -FilePath $office -ArgumentList "/configure $config" -NoNewWindow -Wait -PassThru
+    if ($proc.ExitCode -eq -1073741510) { throw "a instalacao foi interrompida (janela fechada ou Ctrl+C). Rode de novo." }
+    if ($proc.ExitCode -ne 0) { throw "o instalador terminou com o codigo $($proc.ExitCode)" }
+
+    # Confere no registro se a edicao foi mesmo instalada
+    $c2r = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration" -ErrorAction SilentlyContinue
+    if ("$($c2r.ProductReleaseIds)" -notlike "*$OfficeEdicao*") { throw "o Office nao aparece como instalado" }
+    Write-Host "Office instalado com sucesso." -ForegroundColor Green
+} catch {
+    Write-Host "Erro no Office: $_" -ForegroundColor Yellow
+    $Falhas += "Office"
+}
+
+# ---- Resumo ------------------------------------------------
+Write-Host ""
+if ($Falhas.Count -eq 0) {
+    Write-Host "Onshore: padronizacao concluida sem erros!" -ForegroundColor Green
+} else {
+    Write-Host "Onshore: padronizacao concluida com pendencias:" -ForegroundColor Yellow
+    $Falhas | ForEach-Object { Write-Host " - $_" -ForegroundColor Yellow }
+}
+Stop-Transcript | Out-Null
